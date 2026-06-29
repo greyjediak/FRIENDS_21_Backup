@@ -1,0 +1,30 @@
+# Build output
+Debug/
+Release/
+*.elf
+*.bin
+*.hex
+*.map
+*.list
+*.o
+*.d
+*.su
+*.cyclo
+
+# STM32CubeIDE / Eclipse workspace cache
+.metadata/
+.settings/
+.launches/
+
+# Local assistant/tool cache
+.claude/
+
+# Temporary rendered datasheet pages
+lis2mdl_page_*.png
+
+# OS/editor noise
+Thumbs.db
+Desktop.ini
+*.swp
+*.tmp
+*.log
