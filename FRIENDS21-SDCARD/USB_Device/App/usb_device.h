@@ -112,3 +112,4 @@ uint8_t USB_Device_TakeCDCRestoredMessage(void);
 #endif
 
 #endif /* __USB_DEVICE__H__ */
+

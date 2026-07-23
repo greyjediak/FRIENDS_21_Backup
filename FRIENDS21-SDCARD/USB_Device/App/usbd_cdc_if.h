@@ -130,3 +130,4 @@ uint8_t CDC_ReadCommand(char *buffer, uint16_t buffer_len);
 #endif
 
 #endif /* __USBD_CDC_IF_H__ */
+

@@ -8,7 +8,7 @@
   *
   * Copyright (c) 2026 STMicroelectronics.
   * All rights reserved.
-  * TEST
+  *
   * This software is licensed under terms that can be found in the LICENSE file
   * in the root directory of this software component.
   * If no LICENSE file comes with this software, it is provided AS-IS.
@@ -56,33 +56,41 @@ SPI_HandleTypeDef hspi2;
 TIM_HandleTypeDef htim2;
 
 /* USER CODE BEGIN PV */
-volatile int16_t x1, sensor1_y, z1, x2, y2, z2; // Raw sensor readings
-static uint8_t usb_startup_sent = 0U; // Tracks whether startup message has been sent
-static uint8_t serial_sensor_print_enabled = 0U; // enables live USB sensor printing
-static uint32_t usb_status_last_ms = 0U; // used to print error status only once per sec
+volatile int16_t x1, sensor1_y, z1, x2, y2, z2;
+static uint8_t usb_startup_sent = 0U;
+static uint8_t serial_sensor_print_enabled = 0U;
+static uint32_t usb_status_last_ms = 0U;
 
 static FATFS sd_fs;
-static FIL sd_log_file;
-
-// SD Card State flags
+static FIL sd_puff_file;
+static FIL sd_mag_file;
+static uint32_t current_puff_id = 0U;
+static uint8_t sd_faulted = 0U;
 static uint8_t sd_mounted = 0U;
 static uint8_t sd_logging = 0U;
 static uint32_t sd_last_sync_ms = 0U;
 
-// Puff Detection Variables
-#define PUFF_SAMPLE_MAX 512U
+#define MAG_BUF_LEN 64U
 
 typedef struct {
+	char timestamp[32];
 	uint32_t ms;
+	uint32_t puff_id;
+	uint32_t puff_active;
 	int16_t s1_x, s1_y, s1_z;
 	uint32_t s1_mag;
 	int16_t s2_x, s2_y, s2_z;
 	uint32_t s2_mag;
-}PuffSample;
+}MagLogSample;
 
-static PuffSample puff_samples[PUFF_SAMPLE_MAX];
-static uint32_t puff_sample_count = 0U;
-static uint32_t puff_start_edge_count = 0U;
+static MagLogSample mag_buffer1[MAG_BUF_LEN];
+static MagLogSample mag_buffer2[MAG_BUF_LEN];
+static MagLogSample *mag_fill_buf = mag_buffer1;
+static MagLogSample *mag_write_buf = mag_buffer2;
+static uint32_t mag_fill_count = 0U;
+static uint32_t mag_write_count = 0U;
+static uint8_t mag_buffer_ready = 0U;
+static uint8_t mag_overrun = 0U;
 
 volatile uint8_t puff_active = 0U;
 volatile uint8_t puff_started = 0U;
@@ -90,14 +98,17 @@ volatile uint8_t puff_ended = 0U;
 volatile uint32_t puff_start_ms = 0U;
 volatile uint32_t puff_end_ms = 0U;
 volatile uint32_t puff_duration_ms = 0U;
-
+volatile uint32_t last_rf_edge_ms = 0U;
+volatile uint32_t rf_edge_count = 0U;
 volatile uint32_t rf_rising_count = 0U;
 volatile uint32_t rf_falling_count = 0U;
 volatile uint32_t last_capture = 0U;
 
-volatile uint32_t last_rf_edge_ms = 0U; // sniffer coil edge detection time
-volatile uint32_t rf_edge_count = 0U; //sniffer coil edge counts
-#define RF_INACTIVITY_TIMEOUT_MS 200U
+static uint32_t puff_start_edge_count = 0U;
+static uint32_t puff_start_rising_count = 0U;
+static uint32_t puff_start_falling_count = 0U;
+
+#define RF_INACTIVITY_TIMEOUT_MS 1000U
 
 /* USER CODE END PV */
 
@@ -124,27 +135,39 @@ static void SDLog_ProcessCommand(void);
 static void SDLog_Start(void);
 static void SDLog_Stop(const char *reason);
 static void SDLog_Eject(void);
+static void SDLog_Abort(const char *operration, FRESULT result);
+
 static void SDLog_WriteSample(uint32_t now_ms,
     int16_t s1_x, int16_t s1_y, int16_t s1_z, uint32_t s1_mag,
     int16_t s2_x, int16_t s2_y, int16_t s2_z, uint32_t s2_mag);
-static FRESULT SDLog_Mount(void);
-static FRESULT SDLog_NextFileName(char *name, size_t name_size);
-static void SDLog_PrintResult(const char *operation, FRESULT result);
+static void SDLog_WritePuffEvent(
+		const char *event,
+		uint32_t start_ms,
+		uint32_t end_ms,
+		uint32_t duration_ms,
+		uint32_t edges,
+		uint32_t rising,
+		uint32_t falling);
 
+static FRESULT SDLog_Mount(void);
+
+static void SDLog_Service(void);
+
+
+static FRESULT SDLog_NextFileName(char *name, size_t name_size);
+static FRESULT SDLog_FindNextRun(char *puff_name, size_t puff_size, char *mag_name, size_t mag_size);
+static void SDLog_FlushMagBuffers(void);
+
+static void SDLog_PrintResult(const char *operation, FRESULT result);
 static HAL_StatusTypeDef USB_CDC_Print(const char *text);
 
-void testLeds(void); // Lindsey's testing func
-void start_puff(void);
-void end_puff(void);
-
-static void SDLog_WritePuffEvent(const char *event,
-                                 uint32_t start_ms,
-                                 uint32_t end_ms,
-                                 uint32_t duration_ms,
-                                 uint32_t edges);
-void testRF_status(void);
-void PuffLogService(void);
-
+/* Puff Operations */
+static void start_puff(void);
+static void end_puff(void);
+static void PuffLogService(void);
+static void testLeds(void);
+static void testRF_status(void);
+static void getTimestamp(char *buf, size_t len);
 
 /* USER CODE END PFP */
 
@@ -192,9 +215,18 @@ int main(void)
   MX_RTC_Init();
   MX_USB_Device_Init();
   /* USER CODE BEGIN 2 */
-  volatile uint8_t id1 = 0, id2 = 0; //WHOAMI Results form LIS2MDL sensors
+  // Override the automatically CubeMX generation
+  __HAL_TIM_SET_CAPTUREPOLARITY(
+		  &htim2,
+		  TIM_CHANNEL_1,
+		  TIM_INPUTCHANNELPOLARITY_BOTHEDGE);
 
-  // Ensure both SPI chips inactive
+  if (HAL_TIM_IC_Start_IT(&htim2, TIM_CHANNEL_1) != HAL_OK)
+  {
+      Error_Handler();
+  }
+  volatile uint8_t id1 = 0, id2 = 0;
+
   CS1_Deselect();
   CS2_Deselect();
 
@@ -215,9 +247,6 @@ int main(void)
   if (id2 == LIS2MDL_WHO_AM_I) {
     LIS2MDL_Init(CS2_Select, CS2_Deselect);
   }
-
-  HAL_TIM_IC_Start_IT(&htim2, TIM_CHANNEL_1); // for PA15 timer callback
-
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -227,10 +256,9 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    USB_Device_Service(); // Switches USB between two modes: CDC and MSC
+    USB_Device_Service(); // switches to USB serial if in cdc mode
     {
-      uint8_t restore_reason = USB_Device_TakeCDCRestoredMessage(); // Checks whether USB serial mode restored after mass storage/eject/disconnect
-
+      uint8_t restore_reason = USB_Device_TakeCDCRestoredMessage();
       if (restore_reason == 1U) {
         (void)USB_CDC_Print("USB mass storage ejected; COM port mode restored\r\n");
       } else if (restore_reason == 2U) {
@@ -243,19 +271,21 @@ int main(void)
         usb_startup_sent = 1U;
       }
     }
+    SDLog_ProcessCommand(); // continually checks for commands typed over serial
 
-    SDLog_ProcessCommand(); // Checking if user typed a command over USB serial
-
-    // Read both sensors and if both succeed, magnitude calculations
+    /* Reads both sensors */
     HAL_StatusTypeDef s1 = LIS2MDL_ReadXYZ((int16_t *)&x1, (int16_t *)&sensor1_y, (int16_t *)&z1, CS1_Select, CS1_Deselect);
     HAL_StatusTypeDef s2 = LIS2MDL_ReadXYZ((int16_t *)&x2, (int16_t *)&y2, (int16_t *)&z2, CS2_Select, CS2_Deselect);
 
-    if ((s1 == HAL_OK) && (s2 == HAL_OK)) {
+    if ((s1 == HAL_OK) && (s2 == HAL_OK))
+    {
       uint32_t now_ms = HAL_GetTick();
+
       uint32_t mag1 = LIS2MDL_MagnitudeRaw((int16_t)x1, (int16_t)sensor1_y, (int16_t)z1);
       uint32_t mag2 = LIS2MDL_MagnitudeRaw((int16_t)x2, (int16_t)y2, (int16_t)z2);
 
-      if (serial_sensor_print_enabled != 0U) {
+      if (serial_sensor_print_enabled != 0U) // This flag generally gets set through SDLog_ProcessCommand with 'p'
+      {
         char usb_line[128];
         int usb_len = snprintf(usb_line, sizeof(usb_line),
                "S1 raw: X=%6d Y=%6d Z=%6d Mag=%5lu\r\n"
@@ -266,30 +296,27 @@ int main(void)
           (void)USB_CDC_Print(usb_line);
         }
       }
-
-      if (puff_active != 0U)
+      if (sd_logging != 0U)
       {
-          if (puff_sample_count < PUFF_SAMPLE_MAX)
-          {
-              PuffSample *ps = &puff_samples[puff_sample_count++];
-
-              ps->ms = now_ms;
-              ps->s1_x = (int16_t)x1;
-              ps->s1_y = (int16_t)sensor1_y;
-              ps->s1_z = (int16_t)z1;
-              ps->s1_mag = mag1;
-
-              ps->s2_x = (int16_t)x2;
-              ps->s2_y = (int16_t)y2;
-              ps->s2_z = (int16_t)z2;
-              ps->s2_mag = mag2;
-          }
+        SDLog_WriteSample(now_ms, (int16_t)x1, (int16_t)sensor1_y, (int16_t)z1, mag1,
+                          (int16_t)x2, (int16_t)y2, (int16_t)z2, mag2);
       }
-
+    }
+    else if ((HAL_GetTick() - usb_status_last_ms) >= 1000U) // if either sensor isn't reading
+    {
+      char usb_line[96];
+      int usb_len = snprintf(usb_line, sizeof(usb_line),
+             "LIS2MDL read status: sensor1=%ld sensor2=%ld\r\n",
+             (long)s1, (long)s2);
+      if ((usb_len > 0) && ((size_t)usb_len < sizeof(usb_line)))
+      {
+        (void)USB_CDC_Print(usb_line);
+      }
+      usb_status_last_ms = HAL_GetTick();
     }
 
-    // Monitor for puff flag changes and log those puffs if any are taken
-    PuffLogService();
+    PuffLogService(); //monitor and watch for puffs
+    SDLog_Service(); //log if there's anything to log
     HAL_Delay(50);
   }
   /* USER CODE END 3 */
@@ -455,6 +482,9 @@ static void MX_RTC_Init(void)
 
   /* USER CODE END RTC_Init 0 */
 
+  RTC_TimeTypeDef sTime = {0};
+  RTC_DateTypeDef sDate = {0};
+
   /* USER CODE BEGIN RTC_Init 1 */
 
   /* USER CODE END RTC_Init 1 */
@@ -470,6 +500,32 @@ static void MX_RTC_Init(void)
   hrtc.Init.OutPutType = RTC_OUTPUT_TYPE_OPENDRAIN;
   hrtc.Init.OutPutRemap = RTC_OUTPUT_REMAP_NONE;
   if (HAL_RTC_Init(&hrtc) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /* USER CODE BEGIN Check_RTC_BKUP */
+
+  /* USER CODE END Check_RTC_BKUP */
+
+  /** Initialize RTC and set the Time and Date
+  */
+  sTime.Hours = 0x0;
+  sTime.Minutes = 0x0;
+  sTime.Seconds = 0x0;
+  sTime.SubSeconds = 0x0;
+  sTime.DayLightSaving = RTC_DAYLIGHTSAVING_NONE;
+  sTime.StoreOperation = RTC_STOREOPERATION_RESET;
+  if (HAL_RTC_SetTime(&hrtc, &sTime, RTC_FORMAT_BCD) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sDate.WeekDay = RTC_WEEKDAY_MONDAY;
+  sDate.Month = RTC_MONTH_JANUARY;
+  sDate.Date = 0x1;
+  sDate.Year = 0x0;
+
+  if (HAL_RTC_SetDate(&hrtc, &sDate, RTC_FORMAT_BCD) != HAL_OK)
   {
     Error_Handler();
   }
@@ -514,7 +570,6 @@ static void MX_SPI1_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN SPI1_Init 2 */
-  // Overrides CubeMX configuration so that SPI1 becomes SPI mode 2, clock polarity high, clock phase 2nd edge, slower speed
   if (HAL_SPI_DeInit(&hspi1) != HAL_OK)
   {
     Error_Handler();
@@ -707,12 +762,61 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
-  HAL_GPIO_WritePin(GPIOA, MAG_CS1_Pin|MAG_CS2_Pin, GPIO_PIN_SET); // User code that sets mag chip high => inactive
+  HAL_GPIO_WritePin(
+      GPIOA,
+      MAG_CS1_Pin | MAG_CS2_Pin,
+      GPIO_PIN_SET);
 
+  HAL_GPIO_WritePin(
+      SD_CS_GPIO_Port,
+      SD_CS_Pin,
+      GPIO_PIN_SET);
   /* USER CODE END MX_GPIO_Init_2 */
 }
 
 /* USER CODE BEGIN 4 */
+
+void HAL_TIM_IC_CaptureCallback(TIM_HandleTypeDef *htim)
+{
+    if ((htim->Instance != TIM2) ||
+        (htim->Channel != HAL_TIM_ACTIVE_CHANNEL_1))
+    {
+        return;
+    }
+
+    uint32_t now_ms = HAL_GetTick();
+
+    last_capture =
+        HAL_TIM_ReadCapturedValue(htim, TIM_CHANNEL_1);
+
+    last_rf_edge_ms = now_ms;
+    rf_edge_count++;
+
+    /*
+     * Since capture is configured for both edges:
+     *
+     * PA15 HIGH after the edge  -> rising edge
+     * PA15 LOW after the edge   -> falling edge
+     */
+    if (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_15) == GPIO_PIN_SET)
+    {
+        rf_rising_count++;
+    }
+    else
+    {
+        rf_falling_count++;
+    }
+
+    /*
+     * Do not perform USB or SD operations here.
+     * Tell the main loop that it needs to begin a puff.
+     */
+    if ((puff_active == 0U) && (puff_started == 0U))
+    {
+        puff_start_ms = now_ms;
+        puff_started = 1U;
+    }
+}
 
 static void CS1_Select(void)   { HAL_GPIO_WritePin(MAG_CS2_GPIO_Port, MAG_CS2_Pin, GPIO_PIN_SET); HAL_GPIO_WritePin(MAG_CS1_GPIO_Port, MAG_CS1_Pin, GPIO_PIN_RESET); }
 static void CS1_Deselect(void) { HAL_GPIO_WritePin(MAG_CS1_GPIO_Port, MAG_CS1_Pin, GPIO_PIN_SET); }
@@ -759,16 +863,8 @@ static void SDLog_ProcessCommand(void)
         serial_sensor_print_enabled = 0U;
         (void)USB_CDC_Print("Serial sensor printing disabled\r\n");
         break;
-    case 'l':
-    	testLeds();
-    	break;
-    case 'f':
-    {
-    	testRF_status();
-    	break;
-    }
     default:
-        (void)USB_CDC_Print("Unknown command. Use d=start, s=stop, e=eject, p=print, x=stop print, l=LED test, f=countRFedges\r\n");
+        (void)USB_CDC_Print("Unknown command. Use d=start, s=stop, e=eject, p=print, x=stop print\r\n");
         break;
     }
 }
@@ -811,57 +907,154 @@ static FRESULT SDLog_NextFileName(char *name, size_t name_size)
     return FR_DENIED;
 }
 
+static FRESULT SDLog_FindNextRun(char *puff_name, size_t puff_size, char *mag_name, size_t mag_size)
+{
+	// This function will return one five things:
+	// An invalid name error. a puff f_stat, a  mag_fstat, or an
+	FILINFO info;
+
+	for (uint32_t i = 1U; i<=999U; i++)
+	{
+		int puff_len = snprintf(puff_name, puff_size, "RUN%04lu_PUFF.csv", (unsigned long)i);
+		int mag_len = snprintf(mag_name, mag_size, "RUN%04lu_MAG.csv", (unsigned long)i);
+
+		// Return Invalid error code if f
+		if((puff_len <= 0) || ((size_t)puff_len >= puff_size) || (mag_len <= 0) || ((size_t)mag_len >= mag_size))
+		{
+			return FR_INVALID_NAME;
+		}
+		FRESULT puff_result = f_stat(puff_name, &info);
+		FRESULT mag_result = f_stat(mag_name, &info);
+		if ((puff_result != FR_OK) && (puff_result != FR_NO_FILE))
+		{
+			return puff_result;
+		}
+		if ((mag_result != FR_OK) && (mag_result != FR_NO_FILE))
+		{
+			return mag_result;
+		}
+		if ((puff_result == FR_NO_FILE) && (mag_result == FR_NO_FILE))
+		{
+			return FR_OK;
+		}
+	}
+	return FR_DENIED;
+}
+
 static void SDLog_Start(void)
 {
+	// Updated version of previous which only logged testX mag data
     FRESULT result;
     UINT written;
-    char filename[24];
-    char message[64];
-    static const char header[] = "row,event,start_ms,end_ms,duration_ms,rf_edges,s1_x,s1_y,s1_z,s1_mag,s2_x,s2_y,s2_z,s2_mag\r\n";
+    char puff_filename[32];
+    char mag_filename[32];
+
+    char message[128];
+
+    // Declare headers for puff events and magnetometer readings
+    static const char puff_header[] = "date,time,puff_id,event,start_ms,end_ms,duration_ms,rf_edges,rising_edges,falling_edges\r\n";
+    static const char mag_header[] = "date,time,ms,puff_id,puff_active,s1_x,s1_y,s1_z,s1_mag,s2_x,s2_y,s2_z,s2_mag\r\n";
 
     if (sd_logging != 0U) {
         (void)USB_CDC_Print("SD logging already active\r\n");
         return;
     }
 
+    // Check mount
     result = SDLog_Mount();
     if (result != FR_OK) {
         SDLog_PrintResult("SD mount failed", result);
         return;
     }
-
-    result = SDLog_NextFileName(filename, sizeof(filename));
+    // find conjunct puff and mag filenames
+    result = SDLog_FindNextRun(puff_filename, sizeof(puff_filename), mag_filename, sizeof(mag_filename));
     if (result != FR_OK) {
-        SDLog_PrintResult("SD filename failed", result);
+        SDLog_PrintResult("Finding next SD run failed", result);
         return;
     }
 
-    result = f_open(&sd_log_file, filename, FA_WRITE | FA_CREATE_NEW);
+    // WRITE TO OR CREATE puff file
+    result = f_open(&sd_puff_file, puff_filename, FA_WRITE | FA_CREATE_NEW);
     if (result != FR_OK) {
-        SDLog_PrintResult("SD file open failed", result);
+        	SDLog_PrintResult("SD puff file open failed", result);
+        	return;
+        }
+
+    // WRITE TO OR CREATE mag file, closing puff file if it fails
+    result = f_open(&sd_mag_file, mag_filename, FA_WRITE | FA_CREATE_NEW);
+    if (result != FR_OK) {
+    		(void)f_close(&sd_puff_file); // CLOSE the already created puff file
+            SDLog_PrintResult("SD mag filename failed", result);
+            return;
+        }
+
+    // write header to puff file
+    result = f_write(&sd_puff_file, puff_header, (UINT)(sizeof(puff_header) - 1U), &written);
+    if ((result != FR_OK) || (written != (UINT)(sizeof(puff_header) - 1U)))
+    {
+    	// Close both files
+        (void)f_close(&sd_puff_file);
+        (void)f_close(&sd_mag_file);
+        // error out
+        SDLog_PrintResult("Puff header write failed", (result == FR_OK) ? FR_DISK_ERR : result);
         return;
     }
-
-    result = f_write(&sd_log_file, header, (UINT)(sizeof(header) - 1U), &written);
-    if ((result != FR_OK) || (written != (UINT)(sizeof(header) - 1U))) {
-        (void)f_close(&sd_log_file);
-        sd_logging = 0U;
-        SDLog_PrintResult("SD header write failed", (result == FR_OK) ? FR_DISK_ERR : result);
-        return;
+    written = 0U;
+    // write mag header to magnetometer file
+    result = f_write(&sd_mag_file, mag_header, (UINT)(sizeof(mag_header) - 1U), &written);
+    if ((result != FR_OK) || (written != (UINT)(sizeof(mag_header) - 1U)))
+    {
+            (void)f_close(&sd_puff_file);
+            (void)f_close(&sd_mag_file);
+            SDLog_PrintResult("Mag header write failed", (result == FR_OK) ? FR_DISK_ERR : result);
+            return;
     }
 
+    // Sync files
+    result = f_sync(&sd_puff_file);
+    if(result == FR_OK)
+    {
+    	result = f_sync(&sd_mag_file); // try mag file
+    }
+    if (result != FR_OK)
+    {
+    	(void)f_close(&sd_puff_file);
+    	(void)f_close(&sd_mag_file);
+    	SDLog_PrintResult("Initial SD sync failed", result);
+    	return;
+    }
+    // set all related flags to false and ready double buffer
+    current_puff_id = 0U;
+    mag_fill_buf = mag_buffer1;
+    mag_write_buf = mag_buffer2;
+    mag_fill_count = 0U;
+    mag_write_count = 0U;
+    mag_buffer_ready = 0U;
+    mag_overrun = 0U;
+    sd_faulted = 0U;
     sd_logging = 1U;
     sd_last_sync_ms = HAL_GetTick();
 
-    int len = snprintf(message, sizeof(message), "SD logging started: %s\r\n", filename);
+    int len = snprintf(message, sizeof(message), "SD logging started: %s and %s\r\n", puff_filename, mag_filename);
     if ((len > 0) && ((size_t)len < sizeof(message))) {
         (void)USB_CDC_Print(message);
     }
 }
 
+static void SDLog_Abort(const char *operation, FRESULT result)
+{
+	sd_faulted = 1U;
+	sd_logging = 0U;
+	(void)f_close(&sd_puff_file);
+	(void)f_close(&sd_mag_file);
+	(void)f_mount(NULL, "", 0U); // Ater a disk error, don't leave sd_mounted = 1U, require fresh mount, otherwise this function assums that the card is still mounted
+	sd_mounted = 0U;
+	SDLog_PrintResult(operation, result);
+
+}
+
 static void SDLog_Stop(const char *reason)
 {
-    FRESULT result = FR_OK;
 
     if (sd_logging == 0U) {
         if (reason != NULL) {
@@ -870,85 +1063,401 @@ static void SDLog_Stop(const char *reason)
         return;
     }
 
-    result = f_sync(&sd_log_file);
-    if (result == FR_OK) {
-        result = f_close(&sd_log_file);
-    } else {
-        (void)f_close(&sd_log_file);
+    SDLog_FlushMagBuffers();
+    if (sd_logging == 0U)
+    {
+    	return;
     }
+
+    FRESULT puff_sync = f_sync(&sd_puff_file);
+    FRESULT mag_sync = f_sync(&sd_mag_file);
+    FRESULT puff_close = f_close(&sd_puff_file);
+    FRESULT mag_close = f_close(&sd_mag_file);
     sd_logging = 0U;
 
-    if (result == FR_OK) {
-        if (reason != NULL) {
-            (void)USB_CDC_Print(reason);
-        }
-    } else {
-        SDLog_PrintResult("SD close failed", result);
+    FRESULT final_result = FR_OK;
+    if(puff_sync != FR_OK) final_result = puff_sync;
+    else if(mag_sync != FR_OK) final_result = mag_sync;
+    else if(puff_close != FR_OK) final_result = puff_close;
+    else if(mag_close !=  FR_OK) final_result = mag_close;
+
+    sd_logging = 0U;
+
+    if (final_result != FR_OK)
+    {
+    	sd_faulted = 1U;
+    	SDLog_PrintResult("SD close/sync failed", final_result);
+    	return;
+    }
+    if (reason != NULL)
+    {
+    	(void)USB_CDC_Print(reason);
     }
 }
 
 static void SDLog_Eject(void)
 {
+	sd_faulted = 0U;
+
     if (sd_logging != 0U) {
         SDLog_Stop(NULL);
+
+        if (sd_faulted != 0U)
+        {
+        	(void)USB_CDC_Print("Eject canceled, SD files did not close safely\r\n");
+        	return;
+        }
     }
 
-    if (sd_mounted != 0U) {
-        (void)f_mount(NULL, "", 1U);
+    // Report unmount error, CANCEL EJECT if unmount fails, do not allow Windows and FatFs access SD card after unsuccessful unmount
+    if (sd_mounted != 0U)
+    {
+        FRESULT result = f_mount(NULL, "", 1U);
+
+        if (result != FR_OK)
+        {
+            SDLog_PrintResult("SD unmount failed", result);
+            (void)USB_CDC_Print(
+                "Eject cancelled; SD remains owned by STM32\r\n");
+            return;
+        }
+
         sd_mounted = 0U;
     }
 
-    (void)USB_CDC_Print("SD synced; switching to USB mass storage. Serial will disconnect; reconnect USB.\r\n");
-    HAL_Delay(200U);
-    if (USB_Device_SwitchToMSC() == 0U) {
-        (void)USB_CDC_Print("USB mass storage switch failed; serial mode restored\r\n");
-    }
+    (void)USB_CDC_Print("SD closed and unmounted; switching to USB mass storage. Reset the board to return to CDC mode.");
+    HAL_Delay(300U);
+    if (USB_Device_SwitchToMSC() == 0U) {(void)USB_CDC_Print("USB mass storage switch failed; CDC restored");}
 }
+
+
 
 static void SDLog_WriteSample(uint32_t now_ms,
     int16_t s1_x, int16_t s1_y, int16_t s1_z, uint32_t s1_mag,
     int16_t s2_x, int16_t s2_y, int16_t s2_z, uint32_t s2_mag)
 {
-    char line[128];
-    UINT written;
-    FRESULT result;
-    int len = snprintf(line, sizeof(line), "%lu,%d,%d,%d,%lu,%d,%d,%d,%lu\r\n",
-                       (unsigned long)now_ms,
-                       s1_x, s1_y, s1_z, (unsigned long)s1_mag,
-                       s2_x, s2_y, s2_z, (unsigned long)s2_mag);
 
-    if ((len <= 0) || ((size_t)len >= sizeof(line))) {
-        SDLog_Stop(NULL);
-        (void)USB_CDC_Print("SD log line format failed\r\n");
+	if (sd_logging == 0U)
+	{
+		return;
+	}
+	if (mag_fill_count >= MAG_BUF_LEN)
+	{
+		if (mag_buffer_ready != 0U)
+		{
+			mag_overrun = 1U;
+			return;
+		}
+		MagLogSample *tmp = mag_write_buf;
+		mag_write_buf = mag_fill_buf;
+		mag_write_count = mag_fill_count;
+		mag_fill_buf = tmp;
+		mag_fill_count = 0U;
+		mag_buffer_ready = 1U;
+	}
+
+	MagLogSample *sample = &mag_fill_buf[mag_fill_count++];
+	getTimestamp(sample->timestamp, sizeof(sample->timestamp));
+	sample->ms = now_ms;
+	sample->puff_id = current_puff_id;
+	sample->puff_active = puff_active;
+	sample->s1_x = s1_x;
+	sample->s1_y = s1_y;
+	sample->s1_z = s1_z;
+	sample->s1_mag = s1_mag;
+	sample->s2_x = s2_x;
+	sample->s2_y = s2_y;
+	sample->s2_z = s2_z;
+	sample->s2_mag = s2_mag;
+
+}
+
+static void SDLog_Service(void)
+{
+	if((sd_logging == 0U) || (mag_buffer_ready == 0U))
+	{
+		return;
+	}
+	char line[192];
+	for (uint32_t i =0U; i < mag_write_count; i++)
+	{
+		MagLogSample *sample = &mag_write_buf[i];
+		int len = snprintf(line, sizeof(line), "%s,%lu,%lu,%u,%d,%d,%d,%lu,%d,%d,%d,%lu\r\n",
+		            							sample->timestamp,
+												(unsigned long)sample->ms,
+												(unsigned long)sample->puff_id,
+												(unsigned int)sample->puff_active,
+												sample->s1_x, sample->s1_y, sample->s1_z,
+												(unsigned long)sample->s1_mag,
+												sample->s2_x, sample->s2_y, sample->s2_z,
+												(unsigned long)sample->s2_mag);
+		if((len <= 0) || ((size_t)len >= sizeof(line)))
+		{
+			SDLog_Abort("MAG line format failed", FR_INT_ERR);
+			return;
+		}
+		UINT written = 0U;
+		FRESULT result = f_write(&sd_mag_file,line,(UINT)len,&written);
+		if ((result != FR_OK) || (written != (UINT)len))
+		{
+			SDLog_Abort("MAG write failed", (result == FR_OK) ? FR_DISK_ERR : result);
+			return;
+		}
+	}
+
+	mag_write_count = 0U;
+	mag_buffer_ready = 0U;
+
+	if ((HAL_GetTick() - sd_last_sync_ms) >= 1000U)
+	{
+		FRESULT result = f_sync(&sd_mag_file);
+		if (result == FR_OK)
+		{
+			result = f_sync(&sd_puff_file);
+		}
+		if (result != FR_OK)
+		{
+			SDLog_Abort("Periodic SD sync failed", result);
+			return;
+		}
+		sd_last_sync_ms = HAL_GetTick(); // UPdate last sync time after successful syncs
+	}
+
+	if (mag_overrun != 0U)
+	{
+		mag_overrun = 0U;
+		(void)USB_CDC_Print("Warning: MAG buffer overrun, samples dropped");
+	}
+}
+
+static void SDLog_FlushMagBuffers(void)
+{
+	if(sd_logging == 0U)
+	{
+		return;
+	}
+
+	if (mag_buffer_ready != 0U)
+	{
+		SDLog_Service();
+		if(sd_logging == 0U)
+		{
+			return;
+		}
+	}
+
+	if (mag_fill_count > 0U)
+	{
+		MagLogSample *tmp = mag_write_buf;
+		mag_write_buf = mag_fill_buf;
+		mag_write_count = mag_fill_count;
+		mag_fill_buf = tmp;
+		mag_fill_count = 0U;
+		mag_buffer_ready = 1U;
+		SDLog_Service();
+	}
+}
+
+static void SDLog_WritePuffEvent(const char *event, uint32_t start_ms, uint32_t end_ms, uint32_t duration_ms, uint32_t edges, uint32_t rising, uint32_t falling)
+{
+	if (sd_logging == 0U)
+	{
+		return;
+	}
+
+	char timestamp[32];
+	char line[176];
+	getTimestamp(timestamp, sizeof(timestamp));
+
+	int len = snprintf(line, sizeof(line), "%s,%lu,%s,%lu,%lu,%lu,%lu,%lu,%lu\r\n", timestamp,
+																				(unsigned long)current_puff_id,
+																				event,
+																				(unsigned long)start_ms,
+																				(unsigned long)end_ms,
+																				(unsigned long)duration_ms,
+																				(unsigned long)edges,
+																				(unsigned long)rising,
+																				(unsigned long)falling);
+	if ((len <= 0) || ((size_t)len >= sizeof(line)))
+	{
+		SDLog_Abort("PUFF line format failed", FR_INT_ERR);
+		return;
+	}
+
+	UINT written = 0U;
+	FRESULT result = f_write(&sd_puff_file, line, (UINT)len, &written);
+	if ((result != FR_OK) || (written != (UINT)len))
+	{
+		SDLog_Abort("PUFF write failed", (result == FR_OK) ? FR_DISK_ERR : result);
+	}
+
+}
+
+// PUFF DETECTION
+
+static void PuffLogService(void)
+{
+    uint32_t now_ms = HAL_GetTick();
+
+    /*
+     * The ISR sets puff_started.
+     * The main loop performs printing and SD writes.
+     */
+    if ((puff_started != 0U) && (puff_active == 0U))
+    {
+        puff_started = 0U;
+        start_puff();
+    }
+
+    /*
+     * A puff ends when no RF edge has been seen for the
+     * inactivity timeout.
+     */
+    if ((puff_active != 0U) &&
+        (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_15) == GPIO_PIN_SET) &&
+        ((uint32_t)(now_ms - last_rf_edge_ms) >=
+         RF_INACTIVITY_TIMEOUT_MS))
+    {
+        end_puff();
+    }
+}
+
+static void start_puff(void)
+{
+    current_puff_id++;
+
+    puff_active = 1U;
+    puff_ended = 0U;
+
+    /*
+     * puff_start_ms was recorded by the ISR at the first edge.
+     */
+    puff_start_edge_count = rf_edge_count;
+    puff_start_rising_count = rf_rising_count;
+    puff_start_falling_count = rf_falling_count;
+
+    // Unset purple and turn green
+    HAL_GPIO_WritePin(LED_RED_GPIO_Port, LED_RED_Pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(LED_BLUE_GPIO_Port, LED_BLUE_Pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(LED_GREEN_GPIO_Port, LED_GREEN_Pin, GPIO_PIN_RESET);
+    char message[96];
+    int len = snprintf(
+        message,
+        sizeof(message),
+        "PUFF %lu START at %lu ms\r\n",
+        (unsigned long)current_puff_id,
+        (unsigned long)puff_start_ms);
+
+    if ((len > 0) && ((size_t)len < sizeof(message)))
+    {
+        (void)USB_CDC_Print(message);
+    }
+
+    SDLog_WritePuffEvent(
+        "START",
+        puff_start_ms,
+        0U,
+        0U,
+        0U,
+        0U,
+        0U);
+}
+
+static void end_puff(void)
+{
+    /*
+     * Use the last actual RF transition as the signal endpoint.
+     */
+    puff_end_ms = last_rf_edge_ms;
+    puff_duration_ms = puff_end_ms - puff_start_ms;
+
+    uint32_t edges =
+        rf_edge_count - puff_start_edge_count;
+    uint32_t rising =
+        rf_rising_count - puff_start_rising_count;
+    uint32_t falling =
+        rf_falling_count - puff_start_falling_count;
+
+    puff_active = 0U;
+    puff_ended = 1U;
+    // unset green and return to purple
+    if (puff_ended == 1U)
+    {
+    	HAL_GPIO_WritePin(LED_RED_GPIO_Port, LED_RED_Pin, GPIO_PIN_RESET);
+    	HAL_GPIO_WritePin(LED_BLUE_GPIO_Port, LED_BLUE_Pin, GPIO_PIN_RESET);
+    	HAL_GPIO_WritePin(LED_GREEN_GPIO_Port, LED_GREEN_Pin, GPIO_PIN_SET);
+    }
+
+    char message[128];
+    int len = snprintf(
+        message,
+        sizeof(message),
+        "PUFF %lu END duration=%lu ms edges=%lu rise=%lu fall=%lu\r\n",
+        (unsigned long)current_puff_id,
+        (unsigned long)puff_duration_ms,
+        (unsigned long)edges,
+        (unsigned long)rising,
+        (unsigned long)falling);
+
+    if ((len > 0) && ((size_t)len < sizeof(message)))
+    {
+        (void)USB_CDC_Print(message);
+    }
+
+    SDLog_WritePuffEvent(
+        "END",
+        puff_start_ms,
+        puff_end_ms,
+        puff_duration_ms,
+        edges,
+        rising,
+        falling);
+}
+
+static void getTimestamp(char *buf, size_t len)
+{
+    RTC_TimeTypeDef time = {0};
+    RTC_DateTypeDef date = {0};
+
+    if ((buf == NULL) || (len == 0U))
+    {
         return;
     }
 
-    result = f_write(&sd_log_file, line, (UINT)len, &written);
-    if ((result != FR_OK) || (written != (UINT)len)) {
-        SDLog_Stop(NULL);
-        SDLog_PrintResult("SD write failed", (result == FR_OK) ? FR_DISK_ERR : result);
+    /*
+     * Read time first, then date.
+     * Reading the date unlocks the RTC shadow registers.
+     */
+    if ((HAL_RTC_GetTime(&hrtc, &time, RTC_FORMAT_BIN) != HAL_OK) ||
+        (HAL_RTC_GetDate(&hrtc, &date, RTC_FORMAT_BIN) != HAL_OK))
+    {
+        (void)snprintf(buf, len, "RTC_ERROR");
         return;
     }
 
-    if ((HAL_GetTick() - sd_last_sync_ms) >= 1000U) {
-        result = f_sync(&sd_log_file);
-        if (result != FR_OK) {
-            SDLog_Stop(NULL);
-            SDLog_PrintResult("SD sync failed", result);
-            return;
-        }
-        sd_last_sync_ms = HAL_GetTick();
-    }
+    (void)snprintf(
+        buf,
+        len,
+        "20%02u-%02u-%02u,%02u:%02u:%02u",
+        (unsigned int)date.Year,
+        (unsigned int)date.Month,
+        (unsigned int)date.Date,
+        (unsigned int)time.Hours,
+        (unsigned int)time.Minutes,
+        (unsigned int)time.Seconds);
 }
 
 static void SDLog_PrintResult(const char *operation, FRESULT result)
 {
     char message[64];
-    int len = snprintf(message, sizeof(message), "%s: FR=%u\r\n", operation, (unsigned int)result);
+    const char *detail = "";
 
-    if (result == FR_NO_FILESYSTEM) {
-        len = snprintf(message, sizeof(message), "%s: no FAT/exFAT volume\r\n", operation);
-    }
+    if (result == FR_NO_FILESYSTEM) detail = "(no FAT/exFAT filesystem)";
+    else if (result == FR_NOT_READY) detail = "(card/drive not ready)";
+    else if (result == FR_WRITE_PROTECTED) detail = " (write protected/read-only)";
+    else if (result == FR_DISK_ERR) detail = " (physical disk I/O error)";
+
+    int len = snprintf(message, sizeof(message), "%s: FR=%u%s\r\n", operation, (unsigned int)result, detail);
 
     if ((len > 0) && ((size_t)len < sizeof(message))) {
         (void)USB_CDC_Print(message);
@@ -1077,260 +1586,6 @@ HAL_StatusTypeDef LIS2MDL_ReadXYZ(int16_t *x, int16_t *y, int16_t *z,
     *y = (int16_t)((raw[3] << 8) | raw[2]);
     *z = (int16_t)((raw[5] << 8) | raw[4]);
     return HAL_OK;
-}
-
-/* Lindsey's added functionality to test */
-void testLeds(void)
-{
-	(void)USB_CDC_Print("Led test start\r\n");
-
-	// FORCE all off
-	(void)USB_CDC_Print("Force all off\r\n");
-	HAL_GPIO_WritePin(LED_RED_GPIO_Port, LED_RED_Pin, GPIO_PIN_SET);
-	HAL_GPIO_WritePin(LED_GREEN_GPIO_Port, LED_GREEN_Pin, GPIO_PIN_SET);
-	HAL_GPIO_WritePin(LED_BLUE_GPIO_Port, LED_BLUE_Pin, GPIO_PIN_SET);
-
-	HAL_Delay(1000);
-
-	(void)USB_CDC_Print("Toggle all\r\n");
-	HAL_GPIO_WritePin(LED_RED_GPIO_Port, LED_RED_Pin, GPIO_PIN_RESET);
-	HAL_Delay(500);
-	HAL_GPIO_WritePin(LED_RED_GPIO_Port, LED_RED_Pin, GPIO_PIN_SET);
-	HAL_Delay(500);
-	HAL_GPIO_WritePin(LED_GREEN_GPIO_Port, LED_GREEN_Pin, GPIO_PIN_RESET);
-	HAL_Delay(500);
-	HAL_GPIO_WritePin(LED_GREEN_GPIO_Port, LED_GREEN_Pin, GPIO_PIN_SET);
-	HAL_Delay(500);
-	HAL_GPIO_WritePin(LED_BLUE_GPIO_Port, LED_BLUE_Pin, GPIO_PIN_RESET);
-	HAL_Delay(500);
-	HAL_GPIO_WritePin(LED_BLUE_GPIO_Port, LED_BLUE_Pin, GPIO_PIN_SET);
-	HAL_Delay(1000);
-
-	//end loop
-	for (int i = 0; i < 3; i++)
-	{
-		HAL_GPIO_WritePin(LED_RED_GPIO_Port, LED_RED_Pin, GPIO_PIN_RESET);
-		HAL_Delay(200);
-		HAL_GPIO_WritePin(LED_RED_GPIO_Port, LED_RED_Pin, GPIO_PIN_SET);
-		HAL_Delay(200);
-	}
-
-	//restore startup mode
-    HAL_GPIO_WritePin(LED_RED_GPIO_Port, LED_RED_Pin, GPIO_PIN_RESET); // on
-    HAL_GPIO_WritePin(LED_BLUE_GPIO_Port, LED_BLUE_Pin, GPIO_PIN_RESET); //on
-    HAL_GPIO_WritePin(LED_GREEN_GPIO_Port, LED_GREEN_Pin, GPIO_PIN_SET);	//off
-
-	USB_CDC_Print("Led sequence functional\r\n");
-}
-
-void rf_test(void)
-{
-	GPIO_PinState rf;
-	USB_CDC_Print("starting RF test\r\n");
-	/*Output stream here*/
-	for(int i =0; i < 100; i++)
-	{
-		rf = HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_15);
-		char msg[32];
-		snprintf(msg, sizeof(msg), "RF=%d\r\n", (int)rf);
-		(void)USB_CDC_Print(msg);
-		HAL_Delay(100);
-	}
-}
-
-// Callback for PA15, any edge gets stored as last_rf_edge_ms and the main loop ends the puff after 200ms of no edges
-void HAL_TIM_IC_CaptureCallback(TIM_HandleTypeDef *htim)
-{
-    if ((htim->Instance == TIM2) &&
-        (htim->Channel == HAL_TIM_ACTIVE_CHANNEL_1))
-    {
-    	uint32_t capture = HAL_TIM_ReadCapturedValue(htim, TIM_CHANNEL_1); // Timer count latched at edge
-        GPIO_PinState rf = HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_15);
-
-        last_capture = capture;
-        rf_edge_count++;
-        last_rf_edge_ms = HAL_GetTick();
-
-        if (rf == GPIO_PIN_SET)
-        {
-        	rf_rising_count++;
-        }
-        else
-        {
-        	rf_falling_count++;
-        }
-
-        if (puff_active == 0U)
-        {
-        	start_puff();
-        }
-
-    }
-}
-
-// In main loop
-void PuffLogService(void)
-{
-
-	char msg[64];
-    if ((puff_active != 0U) &&
-        ((HAL_GetTick() - last_rf_edge_ms) > RF_INACTIVITY_TIMEOUT_MS))
-    {
-        end_puff();
-    }
-
-    if (puff_started != 0U)
-    {
-        puff_started = 0U;
-
-        snprintf(msg,sizeof(msg),"PUFF START @ %lu ms\r\n",(unsigned long)puff_start_ms);
-
-        USB_CDC_Print(msg);
-
-        SDLog_WritePuffEvent("START",
-                             puff_start_ms,
-                             0U,
-                             0U,
-                             rf_edge_count - puff_start_edge_count);
-    }
-
-    if (puff_ended != 0U)
-    {
-        puff_ended = 0U;
-        snprintf(msg,sizeof(msg),"PUFF END @ %lu ms\r\n", (unsigned long)puff_end_ms);
-
-        USB_CDC_Print(msg);
-
-        char summary[80];
-
-        // Prints the full summary to terminal for testing
-        snprintf(summary, sizeof(summary),
-            "Duration=%lu ms  Samples=%lu  Edges=%lu\r\n",
-            (unsigned long)puff_duration_ms,
-            (unsigned long)puff_sample_count,
-            (unsigned long)(rf_edge_count - puff_start_edge_count));
-
-        USB_CDC_Print(summary);
-// Logs it
-        SDLog_WritePuffEvent("END",
-                             puff_start_ms,
-                             puff_end_ms,
-                             puff_duration_ms,
-                             rf_edge_count - puff_start_edge_count);
-
-        for (uint32_t i = 0U; i < puff_sample_count; i++)
-        {
-            if ((puff_samples[i].ms >= puff_start_ms) &&
-                (puff_samples[i].ms <= puff_end_ms))
-            {
-
-            	char msg[160];
-            	int len = snprintf(msg, sizeof(msg), "%lu S1=(%d,%d,%d) Mag=%lu S2=(%d,%d,%d) Mag=%lu\r\n",
-            					  (unsigned long)puff_samples[i].ms,
-                                  puff_samples[i].s1_x,
-                                  puff_samples[i].s1_y,
-                                  puff_samples[i].s1_z,
-                                  puff_samples[i].s1_mag,
-                                  puff_samples[i].s2_x,
-                                  puff_samples[i].s2_y,
-                                  puff_samples[i].s2_z,
-                                  puff_samples[i].s2_mag);
-
-            	if (len > 0 && ((size_t)len < sizeof(msg)))
-            	{
-
-            		USB_CDC_Print(msg);
-            		HAL_Delay(2);
-            	}
-//                SDLog_WriteSample(puff_samples[i].ms,
-//                                  puff_samples[i].s1_x,
-//                                  puff_samples[i].s1_y,
-//                                  puff_samples[i].s1_z,
-//                                  puff_samples[i].s1_mag,
-//                                  puff_samples[i].s2_x,
-//                                  puff_samples[i].s2_y,
-//                                  puff_samples[i].s2_z,
-//                                  puff_samples[i].s2_mag);
-            }
-        }
-
-        puff_sample_count = 0U;
-    }
-}
-
-void start_puff(void)
-{
-	puff_active = 1U;
-	puff_started = 1U;
-	puff_start_ms = HAL_GetTick(); // Temporary, will need to configure an external timer
-
-	puff_sample_count = 0U;
-	puff_start_edge_count = rf_edge_count;
-
-	// Green LED on
-	HAL_GPIO_WritePin(LED_GREEN_GPIO_Port, LED_GREEN_Pin, GPIO_PIN_RESET);
-}
-
-void end_puff(void)
-{
-	// Demo for testing
-
-	// only clear in main loop puff_started
-	puff_active = 0U;
-	puff_ended = 1U;
-
-
-	puff_end_ms = last_rf_edge_ms;
-	puff_duration_ms = puff_end_ms - puff_start_ms;
-
-	// Green LED off
-	HAL_GPIO_WritePin(LED_GREEN_GPIO_Port, LED_GREEN_Pin, GPIO_PIN_SET);
-	// Turn Blue LED on so we know end_puff reached
-	HAL_GPIO_WritePin(LED_BLUE_GPIO_Port, LED_BLUE_Pin, GPIO_PIN_RESET);
-
-}
-
-static void SDLog_WritePuffEvent(const char *event, uint32_t start_ms, uint32_t end_ms, uint32_t duration_ms, uint32_t edges)
-{
-	char line[128];
-	UINT written;
-	FRESULT result;
-
-	if (sd_logging == 0U)
-	{
-		return;
-	}
-	int len = snprintf(line, sizeof(line), "PUFF, %s, %lu, %lu, %lu, %lu,\r\n", event, (unsigned long)start_ms, (unsigned long)end_ms, (unsigned long)duration_ms, (unsigned long)edges);
-	if ((len <=0) || ((size_t)len >= sizeof(line))) {
-		return;
-	}
-
-	result = f_write(&sd_log_file, line, (UINT)len, &written);
-
-	if ((result != FR_OK) || (written != (UINT)len))
-	{
-		SDLog_Stop(NULL);
-		SDLog_PrintResult("SD puff write failed", result);
-	}
-}
-
-// Test function to count and confirm edge trigger on test vape
-void testRF_status(void)
-{
-	char msg[128];
-	int len = snprintf(msg, sizeof(msg),
-			"RF edges=%lu rising=%lu falling=%lu, level=%u last_capture=%lu active=%u\r\n",
-			(unsigned long)rf_edge_count,
-			(unsigned long)rf_rising_count,
-			(unsigned long)rf_falling_count,
-			(unsigned int)HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_15),
-			(unsigned long)last_capture,
-			(unsigned int)puff_active);
-
-	if ((len > 0) && ((size_t)len < sizeof(msg)))
-	{
-		USB_CDC_Print(msg);
-	}
 }
 
 /* USER CODE END 4 */

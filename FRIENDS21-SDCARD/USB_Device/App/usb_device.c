@@ -238,3 +238,4 @@ uint8_t USB_Device_TakeCDCRestoredMessage(void)
 /**
   * @}
   */
+
