@@ -1,0 +1,51 @@
+# Host-side tooling for the FRIENDS21 BLE magnetometer stream.
+#
+#   live_mag_ble.py    subscribes over BLE, decodes the 20-byte packet, live plot
+#   plot_mag_spin.py   offline circle/sphere fit from a MAG csv (SD card or live)
+#
+# ---------------------------------------------------------------------------
+# INSTALL -- run this in Windows PowerShell, NOT in WSL:
+#
+#     python -m pip install -r requirements.txt
+#
+# Use "python -m pip", not bare "pip". There are several Python installs on a
+# typical Windows box (python.org, MSYS2, WSL); "python -m pip" guarantees the
+# packages land in the same interpreter that "python" runs. To check which that
+# is:  python -c "import sys; print(sys.executable)"
+#
+# ---------------------------------------------------------------------------
+# WSL DOES NOT WORK for live_mag_ble.py. WSL2 has no Bluetooth adapter
+# passthrough -- no BlueZ, no HCI device -- so bleak cannot see the radio no
+# matter what is installed. Debian's Python will also refuse pip installs
+# outright (PEP 668, "externally-managed-environment"), which is the usual
+# first symptom. Run the BLE client from Windows.
+#
+# plot_mag_spin.py is pure file processing and runs fine anywhere.
+# ---------------------------------------------------------------------------
+
+# BLE client. Windows backend uses WinRT, so Windows 10 1709+ and a BLE-capable
+# adapter are required. Only live_mag_ble.py needs this.
+bleak>=0.22
+
+# Least-squares circle/sphere fits and packet math.
+numpy>=1.24
+
+# Live and offline plots. FuncAnimation's cache_frame_data arg needs >=3.6.
+matplotlib>=3.6
+
+# CSV loading in plot_mag_spin.py only.
+pandas>=2.0
+
+# ---------------------------------------------------------------------------
+# Verified working on Windows 11 with:
+#     Python 3.12.7, bleak 3.0.2, numpy 2.4.4, matplotlib 3.10.9, pandas 3.0.3
+# (bleak 3.x checked explicitly: discover(), BleakClient context manager,
+#  start_notify() callback signature and is_connected all unchanged.)
+#
+# If you would rather isolate this from your system Python:
+#     python -m venv .venv
+#     .venv\Scripts\Activate.ps1          (PowerShell)
+#     python -m pip install -r requirements.txt
+# A venv is just a folder with its own site-packages; activating it changes
+# what "python" means in that shell. Deactivate with:  deactivate
+# ---------------------------------------------------------------------------
